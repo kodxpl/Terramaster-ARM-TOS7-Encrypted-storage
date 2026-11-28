@@ -9,8 +9,12 @@
 #  Encrypted arrays are listed by md UUID in /opt/lvmshim/pools.conf, so it
 #  does not matter whether TOS names an array md1, md2, md127 ...
 #  An open array /dev/mdN is always mapped as /dev/mapper/cryptN.
+#
+#  iSCSI (tgt): if tgt is installed, its start is held until the pools are
+#  unlocked and every export image in /etc/tgt/conf.d exists, so the exports
+#  never come up without their disk (LUN) after a reboot.
 # =============================================================================
-KIT_VERSION=2026-11-22
+KIT_VERSION=2026-11-29
 set -e
 [ "$(id -u)" = 0 ] || { echo "run as root"; exit 1; }
 
@@ -511,12 +515,43 @@ if __name__ == '__main__':
     main()
 EOF_WEB
 
+cat > $D/tgt-wait.sh <<'EOF_TGTWAIT'
+#!/bin/bash
+# ExecStartPre of tgt.service (drop-in installed by the kit). tgt itself starts
+# after luks-pools.service, i.e. after the unlock; this then waits until TOS has
+# mounted the volumes, i.e. until every backing-store file of /etc/tgt/conf.d
+# exists. Without it tgt-admin creates the targets but silently skips each LUN
+# whose image is missing: clients log in and see no disk.
+# Gives up after TGT_WAIT_MAX seconds (default 600) and lets tgt start anyway.
+[ -r /opt/lvmshim/settings.conf ] && . /opt/lvmshim/settings.conf
+MAX=${TGT_WAIT_MAX:-600}
+files=$(awk '$1=="backing-store" {print $2}' /etc/tgt/conf.d/*.conf 2>/dev/null)
+[ -n "$files" ] || exit 0
+t=0
+while :; do
+  missing=""
+  for f in $files; do [ -f "$f" ] || missing="$missing $f"; done
+  if [ -z "$missing" ]; then
+    [ $t -gt 0 ] && logger -t luks-pools "tgt: export images present after ${t}s, starting tgt"
+    exit 0
+  fi
+  if [ $t -ge "$MAX" ]; then
+    logger -t luks-pools "tgt: still missing after ${MAX}s:$missing - starting tgt anyway (those exports have no disk)"
+    exit 0
+  fi
+  sleep 2; t=$((t+2))
+done
+EOF_TGTWAIT
+
 cat > $D/settings.conf.default <<'EOF_SET'
 # /opt/lvmshim/settings.conf
 # Seconds to wait for the unlock at boot before powering off; 0 = wait forever.
 UNLOCK_TIMEOUT=0
 # Port of the browser unlock page (https); 0 disables the page.
 UNLOCK_WEB_PORT=8443
+# Seconds tgt (iSCSI) waits after the unlock for its export images to appear.
+# After changing it, re-run luks-kit-install.sh (it sets tgt's start timeout to this + 300).
+TGT_WAIT_MAX=600
 EOF_SET
 
 # -----------------------------------------------------------------------------
@@ -575,6 +610,25 @@ for u in $(pool_uuids); do
     [ -n "$mp" ] && ok "volume $vg/$lv mounted on $mp" || bad "volume $vg/$lv not mounted"
   done
 done
+if [ -n "$(awk '$1=="backing-store"' /etc/tgt/conf.d/*.conf 2>/dev/null)" ]; then
+  echo "== iSCSI exports (tgt)"
+  [ -x /opt/lvmshim/tgt-wait.sh ] && systemctl cat tgt.service 2>/dev/null | grep -q '/opt/lvmshim/tgt-wait.sh' \
+    && ok "tgt waits for unlock and export images at boot" || bad "tgt boot drop-in missing (re-run luks-kit-install.sh)"
+  if pgrep -x tgtd >/dev/null; then
+    live=$(tgtadm --lld iscsi --mode target --op show 2>/dev/null | awk '
+      /^Target [0-9]+:/ { iqn=$3; next }
+      /^ +LUN: [0-9]+/ { lun=$2 }
+      /Backing store path:/ && lun > 0 { print iqn, $4 }')
+    while read -r iqn img; do
+      [ -n "$iqn" ] || continue
+      if printf '%s\n' "$live" | grep -qxF "$iqn $img"; then ok "export ${iqn##*:} has its disk $img"
+      elif [ ! -f "$img" ]; then bad "export ${iqn##*:}: image $img does not exist"
+      else bad "export ${iqn##*:} has NO disk (LUN) - $img not attached (fix: systemctl restart tgt)"; fi
+    done < <(awk '/<target /{ iqn=$2; sub(/>$/, "", iqn) } $1=="backing-store" { print iqn, $2 }' /etc/tgt/conf.d/*.conf 2>/dev/null)
+  else
+    bad "tgtd is not running (systemctl start tgt)"
+  fi
+fi
 echo "== misc"
 [ -s /run/lvmshim/unhandled.log ] && bad "unhandled lsblk calls in /run/lvmshim/unhandled.log" || ok "no unhandled lsblk calls"
 echo
@@ -1074,6 +1128,25 @@ ExecStart=/opt/lvmshim/wait-unlock.sh
 [Install]
 WantedBy=tnas-system.target
 EOF_UNIT
+
+# iSCSI: start tgt only after the unlock and once its export images exist
+if systemctl cat tgt.service >/dev/null 2>&1; then
+  mkdir -p /etc/systemd/system/tgt.service.d
+  rm -f /etc/systemd/system/tgt.service.d/wait-volumes.conf     # older manual workaround
+  TGT_WAIT_MAX=600; . $D/settings.conf
+  TGT_TIMEOUT=$(( ${TGT_WAIT_MAX:-600} + 300 ))    # wait limit + 5 min for tgtd itself
+  cat > /etc/systemd/system/tgt.service.d/luks-pools.conf <<EOF_TGT
+# installed by luks-kit-install.sh - see /opt/lvmshim/tgt-wait.sh
+# TimeoutStartSec = TGT_WAIT_MAX + 300; re-run the installer after changing TGT_WAIT_MAX
+[Unit]
+After=luks-pools.service
+
+[Service]
+TimeoutStartSec=$TGT_TIMEOUT
+ExecStartPre=/opt/lvmshim/tgt-wait.sh
+EOF_TGT
+  echo "tgt: start held until pools are unlocked and export images exist (tgt.service.d/luks-pools.conf)"
+fi
 
 # keep a copy of this installer next to the data (survives firmware updates of /opt)
 cp -f "$0" /root/luks-pools/luks-kit-install.sh 2>/dev/null || true
